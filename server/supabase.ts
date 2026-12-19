@@ -120,11 +120,11 @@ export async function verifySingleOwner(
         reason: 'Database schema is not initialized yet. Run supabase/schema.sql in your Supabase SQL Editor.',
       };
     }
-    // If RLS prevents reading another user's lock row, check if we have service role
-    if (!serviceClient) {
-      return { allowed: true };
-    }
-    return { allowed: false, reason: 'Unable to verify single-owner lock.' };
+    // Fail-closed: never allow access if the single-owner lock cannot be verified.
+    return {
+      allowed: false,
+      reason: 'Unable to verify single-owner lock safely.',
+    };
   }
 
   if (!lockRow) {

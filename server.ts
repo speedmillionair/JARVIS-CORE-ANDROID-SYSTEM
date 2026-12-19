@@ -9,6 +9,7 @@ import {
   createAnonClient,
   createServiceClient,
   getSupabaseConfigStatus,
+  requireOwnerAuth,
   verifyCsrfOrigin,
 } from './server/supabase.ts';
 import { authRouter } from './server/routes/auth.ts';
@@ -56,7 +57,21 @@ async function startServer() {
 
   app.set('trust proxy', 1);
   app.use(cookieParser());
-  app.use(express.json({ limit: '8mb' }));
+  app.use(
+    express.json({
+      limit: '8mb',
+      verify: (req, _res, buf) => {
+        const pathname = ((req as express.Request).originalUrl ?? req.url ?? '').split('?')[0];
+        if (
+          pathname === '/api/telephony/sip/inbound' ||
+          pathname === '/api/telephony/sip/outbound' ||
+          pathname === '/api/telephony/sip/events'
+        ) {
+          (req as express.Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+        }
+      },
+    })
+  );
 
   // Health & readiness diagnostics (exposes boolean flags, status codes, and env var names only, never secret values)
   app.get('/api/health', async (_req, res) => {
@@ -615,15 +630,53 @@ async function startServer() {
     }
   });
 
-  // Read-only SQL schema blueprint for setting up the External Supabase project
-  app.get('/api/setup/schema', (_req, res) => {
-    const schemaPath = path.resolve(__dirname, 'supabase', 'schema.sql');
-    if (!fs.existsSync(schemaPath)) {
-      res.status(404).json({ error: 'Schema blueprint not found.' });
+  // Read-only SQL schema blueprint: public ONLY prior to initial schema/owner setup, owner-only thereafter
+  app.get('/api/setup/schema', async (req, res) => {
+    const sendSchema = () => {
+      const schemaPath = path.resolve(__dirname, 'supabase', 'schema.sql');
+      if (!fs.existsSync(schemaPath)) {
+        res.status(404).json({ error: 'Schema blueprint not found.' });
+        return;
+      }
+      const sql = fs.readFileSync(schemaPath, 'utf8');
+      res.json({ sql });
+    };
+
+    const sb = getSupabaseConfigStatus();
+    if (!sb.configured) {
+      sendSchema();
       return;
     }
-    const sql = fs.readFileSync(schemaPath, 'utf8');
-    res.json({ sql });
+
+    let initialized = true; // Fail-closed default if check throws unexpectedly
+    try {
+      const checkClient = createServiceClient() ?? createAnonClient();
+      const { data: lockRow, error: lockErr } = await checkClient
+        .from('system_owner_lock')
+        .select('owner_user_id')
+        .eq('id', 1)
+        .maybeSingle();
+
+      if (lockErr) {
+        const code = (lockErr.code ?? '').toUpperCase();
+        if (code === '42P01' || code === 'PGRST205') {
+          initialized = false;
+        } else {
+          initialized = true;
+        }
+      } else {
+        initialized = Boolean(lockRow?.owner_user_id);
+      }
+    } catch {
+      initialized = true;
+    }
+
+    if (!initialized) {
+      sendSchema();
+      return;
+    }
+
+    await requireOwnerAuth(req, res, sendSchema);
   });
 
   // Stage 5 Provider-Independent SIP Webhooks (HMAC signature verified, exempt from browser CSRF Origin check)

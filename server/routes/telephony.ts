@@ -50,7 +50,11 @@ async function handleSipWebhook(
     return;
   }
 
-  const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
+  const rawBody = (req as express.Request & { rawBody?: string }).rawBody;
+  if (typeof rawBody !== 'string') {
+    res.status(400).json({ error: 'Raw request body is required for SIP webhook HMAC verification.' });
+    return;
+  }
   const signature = req.header('x-jarvis-signature');
   if (!genericSipAdapter.verifySignature(rawBody, signature)) {
     res.status(401).json({ error: 'Invalid SIP webhook signature.' });

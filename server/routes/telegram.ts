@@ -17,6 +17,7 @@ import type { AppLanguage } from '../types.ts';
 export const telegramRouter = Router();
 
 const processedUpdateIds = new Set<number>();
+const inFlightUpdateIds = new Set<number>();
 
 function markUpdateProcessed(updateId: number): void {
   processedUpdateIds.add(updateId);
@@ -64,24 +65,29 @@ telegramRouter.post('/webhook', async (req, res) => {
     return;
   }
 
-  if (parsed.updateId !== null && processedUpdateIds.has(parsed.updateId)) {
-    res.status(200).json({ ok: true, duplicate: true });
-    return;
-  }
-
-  const serviceClient = createServiceClient();
-  if (!serviceClient) {
-    res.status(503).json({
-      error: 'SUPABASE_SERVICE_ROLE_KEY is required to process Telegram commands.',
-    });
-    return;
+  const claimedUpdateId = parsed.updateId;
+  if (claimedUpdateId !== null) {
+    if (processedUpdateIds.has(claimedUpdateId) || inFlightUpdateIds.has(claimedUpdateId)) {
+      res.status(200).json({ ok: true, duplicate: true });
+      return;
+    }
+    inFlightUpdateIds.add(claimedUpdateId);
   }
 
   let ownerIdForCatch: string | null = null;
   let conversationIdForCatch: string | null = null;
   let uiLanguageForCatch: AppLanguage = 'ar';
+  let serviceClient: ReturnType<typeof createServiceClient> = null;
 
   try {
+    serviceClient = createServiceClient();
+    if (!serviceClient) {
+      res.status(503).json({
+        error: 'SUPABASE_SERVICE_ROLE_KEY is required to process Telegram commands.',
+      });
+      return;
+    }
+
     const { data: lockRow, error: lockErr } = await serviceClient
       .from('system_owner_lock')
       .select('owner_user_id')
@@ -254,7 +260,27 @@ telegramRouter.post('/webhook', async (req, res) => {
           uiLanguage === 'ar'
             ? 'يتطلب محرك swift-action جلسة Supabase Auth JWT نشطة للمالك. استخدم الأوامر السريعة (/gold, /tasks, /projects, /health) أو افتح لوحة J.A.R.V.I.S. عبر المتصفح.'
             : 'swift-action requires an active Supabase Auth user JWT session. Use quick commands (/gold, /tasks, /projects, /health) or open the J.A.R.V.I.S. web app.';
-        await sendTelegramMessage(noJwtMsg);
+        const delivery = await sendTelegramMessage(noJwtMsg);
+        await serviceClient.from('execution_logs').insert({
+          owner_id: ownerId,
+          conversation_id: conversationId,
+          tool_name: 'telegram_webhook_reply',
+          action_summary: 'Unable to mint owner JWT for swift-action (early exit logged)',
+          status: 'failed',
+          input_payload: sanitizePayloadForLog({
+            update_id: parsed.updateId,
+            engine: 'swift_action',
+            reason: 'missing_background_owner_jwt',
+          }),
+          output_payload: {
+            message_id: delivery.messageId ?? null,
+            delivered: delivery.ok,
+            noBlindRetry: true,
+          },
+          error_message: delivery.ok
+            ? 'Unable to mint owner JWT for swift-action.'
+            : redactSecrets(delivery.error ?? 'Unable to mint owner JWT and failed to deliver notice.'),
+        });
         res.status(200).json({ ok: false, error: 'Unable to mint owner JWT for swift-action.' });
         return;
       }
@@ -325,7 +351,7 @@ telegramRouter.post('/webhook', async (req, res) => {
     const rawMsg = err instanceof Error ? err.message : 'Telegram webhook processing failed.';
     const message = redactSecrets(rawMsg);
 
-    if (ownerIdForCatch) {
+    if (ownerIdForCatch && serviceClient) {
       await serviceClient.from('execution_logs').insert({
         owner_id: ownerIdForCatch,
         conversation_id: conversationIdForCatch,
@@ -357,5 +383,9 @@ telegramRouter.post('/webhook', async (req, res) => {
 
     // Acknowledge with 200 once logged & alerted so Telegram stops infinitely retrying the same update_id
     res.status(200).json({ ok: false, alerted: Boolean(ownerIdForCatch), error: message });
+  } finally {
+    if (claimedUpdateId !== null) {
+      inFlightUpdateIds.delete(claimedUpdateId);
+    }
   }
 });

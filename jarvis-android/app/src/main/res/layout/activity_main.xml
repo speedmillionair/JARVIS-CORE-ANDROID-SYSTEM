@@ -131,6 +131,15 @@
             android:textColor="#FFFFFF" />
 
         <Button
+            android:id="@+id/btnSendDryRunTest"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:backgroundTint="#0E7490"
+            android:text="Send DRY_RUN Test Signal"
+            android:textColor="#FFFFFF" />
+
+        <Button
             android:id="@+id/btnOpenNotificationAccess"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

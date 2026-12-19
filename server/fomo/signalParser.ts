@@ -1,12 +1,155 @@
 import crypto from 'crypto';
 import type {
+  FomoExitScope,
   FomoMarketType,
   FomoParsedSignal,
   FomoRawSignalInput,
   FomoSignalClassification,
+  FomoTimeAssessment,
   FomoTradeSide,
   FomoTraderWatchItem,
 } from './types.ts';
+
+export const FOMO_MAX_TRADE_AGE_MS = 90_000;
+export const FOMO_MAX_NOTIFICATION_LAG_MS = 60_000;
+export const FOMO_CLOCK_SKEW_THRESHOLD_MS = 30_000;
+
+function parsePositiveNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.replace(/[,\s%]/g, '');
+    if (!cleaned) return null;
+    const num = Number(cleaned);
+    if (Number.isFinite(num) && num >= 0) {
+      return num;
+    }
+  }
+  return null;
+}
+
+function inferExitScope(params: {
+  side: FomoTradeSide;
+  explicitScope: string | null | undefined;
+  explicitPercent: number | null;
+  explicitQty: number | null;
+  tradeValueUsd: number | null;
+  rawText: string;
+}): { exitScope: FomoExitScope; exitPercent: number | null; exitQty: number | null } {
+  if (params.side !== 'SELL') {
+    return { exitScope: 'UNKNOWN', exitPercent: null, exitQty: null };
+  }
+
+  const normalizedExplicit = (params.explicitScope ?? '').trim().toUpperCase();
+  if (normalizedExplicit === 'FULL') {
+    return { exitScope: 'FULL', exitPercent: 100, exitQty: params.explicitQty };
+  }
+  if (normalizedExplicit === 'PARTIAL_PERCENT') {
+    return { exitScope: 'PARTIAL_PERCENT', exitPercent: params.explicitPercent, exitQty: null };
+  }
+  if (normalizedExplicit === 'PARTIAL_QTY') {
+    return { exitScope: 'PARTIAL_QTY', exitPercent: null, exitQty: params.explicitQty };
+  }
+  if (normalizedExplicit === 'PARTIAL_USD') {
+    return { exitScope: 'PARTIAL_USD', exitPercent: null, exitQty: null };
+  }
+
+  if (params.explicitPercent !== null) {
+    if (params.explicitPercent === 100) {
+      return { exitScope: 'FULL', exitPercent: 100, exitQty: params.explicitQty };
+    }
+    return { exitScope: 'PARTIAL_PERCENT', exitPercent: params.explicitPercent, exitQty: null };
+  }
+
+  if (params.explicitQty !== null) {
+    return { exitScope: 'PARTIAL_QTY', exitPercent: null, exitQty: params.explicitQty };
+  }
+
+  const pctMatch = params.rawText.match(
+    /\b(?:sold|sell|exited|trimmed|dumped|closed|بيع|باع)\b[^%\n]{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/i
+  );
+  if (pctMatch) {
+    const pct = Number(pctMatch[1]);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100) {
+      return {
+        exitScope: pct === 100 ? 'FULL' : 'PARTIAL_PERCENT',
+        exitPercent: pct,
+        exitQty: null,
+      };
+    }
+  }
+
+  if (/\b(full\s+exit|closed?\s+(?:entire|all|full)|sold\s+all|100\s*%|إغلاق\s*كامل|بيع\s*كامل)\b/i.test(params.rawText)) {
+    return { exitScope: 'FULL', exitPercent: 100, exitQty: null };
+  }
+
+  if (params.tradeValueUsd !== null && params.tradeValueUsd > 0) {
+    return { exitScope: 'PARTIAL_USD', exitPercent: null, exitQty: null };
+  }
+
+  // Never assume SELL implies 100% close when scope is missing
+  return { exitScope: 'UNKNOWN', exitPercent: null, exitQty: null };
+}
+
+function evaluateSignalTime(params: {
+  receivedAtIso: string;
+  tradeEventTimeIso: string | null;
+  notificationPostTimeIso: string | null;
+  clientObservedStale: boolean;
+}): { assessment: FomoTimeAssessment; lagMs: number | null; reason: string | null } {
+  const receivedMs = new Date(params.receivedAtIso).getTime();
+
+  if (params.tradeEventTimeIso) {
+    const tradeMs = new Date(params.tradeEventTimeIso).getTime();
+    const deltaMs = receivedMs - tradeMs;
+    if (deltaMs < -FOMO_CLOCK_SKEW_THRESHOLD_MS) {
+      return {
+        assessment: 'CLOCK_SKEW_UNVERIFIED',
+        lagMs: deltaMs,
+        reason: `Trade event timestamp is ${Math.abs(Math.round(deltaMs / 1000))}s in the future (threshold +${FOMO_CLOCK_SKEW_THRESHOLD_MS / 1000}s).`,
+      };
+    }
+    if (deltaMs > FOMO_MAX_TRADE_AGE_MS || params.clientObservedStale) {
+      return {
+        assessment: 'STALE',
+        lagMs: deltaMs,
+        reason: `Trade event age (${Math.round(deltaMs / 1000)}s) exceeded max allowed ${FOMO_MAX_TRADE_AGE_MS / 1000}s or was flagged stale by client.`,
+      };
+    }
+    return { assessment: 'FRESH', lagMs: deltaMs, reason: null };
+  }
+
+  if (params.notificationPostTimeIso) {
+    const postMs = new Date(params.notificationPostTimeIso).getTime();
+    const deltaMs = receivedMs - postMs;
+    if (deltaMs < -FOMO_CLOCK_SKEW_THRESHOLD_MS) {
+      return {
+        assessment: 'CLOCK_SKEW_UNVERIFIED',
+        lagMs: deltaMs,
+        reason: `Notification postTime is ${Math.abs(Math.round(deltaMs / 1000))}s in the future (threshold +${FOMO_CLOCK_SKEW_THRESHOLD_MS / 1000}s).`,
+      };
+    }
+    if (deltaMs > FOMO_MAX_NOTIFICATION_LAG_MS || params.clientObservedStale) {
+      return {
+        assessment: 'STALE',
+        lagMs: deltaMs,
+        reason: `Notification lag (${Math.round(deltaMs / 1000)}s) exceeded max allowed ${FOMO_MAX_NOTIFICATION_LAG_MS / 1000}s or was flagged stale by client.`,
+      };
+    }
+    return { assessment: 'FRESH', lagMs: deltaMs, reason: null };
+  }
+
+  if (params.clientObservedStale) {
+    return {
+      assessment: 'STALE',
+      lagMs: null,
+      reason: 'Signal was flagged stale by client before server delivery.',
+    };
+  }
+
+  return { assessment: 'MISSING', lagMs: null, reason: null };
+}
 
 function normalizeHandle(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -286,12 +429,41 @@ export function parseAndClassifyFomoSignal(
     parseTradeValueUsd(payload?.amountUsd) ??
     textExtracted.tradeValueUsd;
 
-  const eventTimestampIso =
+  const notificationPostTimeIso =
+    normalizeTimestampIso(input.notificationPostTimeIso) ??
+    normalizeTimestampIso(payload?.notificationPostTimeIso) ??
+    null;
+
+  // Strictly NEVER substitute Android notificationPostTime as tradeEventTime!
+  const explicitTradeEventTimeIso =
+    normalizeTimestampIso(input.tradeEventTimeIso) ??
+    normalizeTimestampIso(payload?.tradeEventTimeIso) ??
+    null;
+
+  const fallbackEventTimestampIso =
     normalizeTimestampIso(input.eventTimestampIso) ??
     normalizeTimestampIso(payload?.eventTimestampIso) ??
     normalizeTimestampIso(payload?.ts) ??
     normalizeTimestampIso(payload?.timestamp) ??
     normalizeTimestampIso(payload?.createdAt) ??
+    null;
+
+  const safeFallbackEventTime =
+    input.source === 'android_notification' &&
+    notificationPostTimeIso !== null &&
+    fallbackEventTimestampIso === notificationPostTimeIso
+      ? null
+      : fallbackEventTimestampIso;
+
+  const tradeEventTimeIso = explicitTradeEventTimeIso ?? safeFallbackEventTime;
+  const eventTimestampIso = tradeEventTimeIso;
+
+  const clientObservedStale = Boolean(
+    input.clientObservedStale === true || payload?.clientObservedStale === true
+  );
+  const clientTimeAssessment =
+    (typeof input.clientTimeAssessment === 'string' && input.clientTimeAssessment.trim()) ||
+    (typeof payload?.clientTimeAssessment === 'string' && payload.clientTimeAssessment.trim()) ||
     null;
 
   const externalEventId =
@@ -328,8 +500,53 @@ export function parseAndClassifyFomoSignal(
     testRunId: input.testRunId,
   });
 
+  const timeEval = evaluateSignalTime({
+    receivedAtIso,
+    tradeEventTimeIso,
+    notificationPostTimeIso,
+    clientObservedStale,
+  });
+
+  const explicitExitScope =
+    input.exitScope ??
+    (typeof payload?.exitScope === 'string' ? payload.exitScope : null);
+  const explicitExitPercent =
+    parsePositiveNumber(input.exitPercent) ??
+    parsePositiveNumber(payload?.exitPercent) ??
+    parsePositiveNumber(payload?.sellPercent);
+  const explicitExitQty =
+    parsePositiveNumber(input.exitQty) ??
+    parsePositiveNumber(payload?.exitQty) ??
+    parsePositiveNumber(payload?.sellQty);
+
+  const exitInfo = inferExitScope({
+    side,
+    explicitScope: explicitExitScope,
+    explicitPercent: explicitExitPercent,
+    explicitQty: explicitExitQty,
+    tradeValueUsd,
+    rawText,
+  });
+
+  const availableBalanceQty =
+    parsePositiveNumber(input.availableBalanceQty) ??
+    parsePositiveNumber(payload?.availableBalanceQty);
+  const availableQuoteUsd =
+    parsePositiveNumber(input.availableQuoteUsd) ??
+    parsePositiveNumber(payload?.availableQuoteUsd);
+
   const reasons: string[] = [];
   let classification: FomoSignalClassification;
+
+  const isSellScopeIncomplete =
+    side === 'SELL' &&
+    (exitInfo.exitScope === 'UNKNOWN' ||
+      (exitInfo.exitScope === 'PARTIAL_PERCENT' &&
+        (exitInfo.exitPercent === null || exitInfo.exitPercent <= 0 || exitInfo.exitPercent > 100)) ||
+      (exitInfo.exitScope === 'PARTIAL_QTY' &&
+        (exitInfo.exitQty === null || exitInfo.exitQty <= 0)) ||
+      (exitInfo.exitScope === 'PARTIAL_USD' &&
+        (tradeValueUsd === null || tradeValueUsd <= 0)));
 
   if (options?.isDuplicate) {
     classification = 'DUPLICATE';
@@ -340,6 +557,12 @@ export function parseAndClassifyFomoSignal(
   } else if (marketType === 'FUTURES') {
     classification = 'FUTURES';
     reasons.push('Futures trade excluded — Spot only policy.');
+  } else if (timeEval.assessment === 'CLOCK_SKEW_UNVERIFIED') {
+    classification = 'CLOCK_SKEW_UNVERIFIED';
+    reasons.push(timeEval.reason ?? 'Signal timestamp exceeded future clock skew threshold.');
+  } else if (timeEval.assessment === 'STALE') {
+    classification = 'STALE';
+    reasons.push(timeEval.reason ?? 'Signal is stale — retained for analysis only.');
   } else if (!matched) {
     classification = 'UNVERIFIED';
     reasons.push('Trader handle is not in the enabled watchlist.');
@@ -353,12 +576,17 @@ export function parseAndClassifyFomoSignal(
     if (side === 'UNKNOWN') reasons.push('Trade side (BUY/SELL) could not be determined.');
     if (!tokenSymbol) reasons.push('Token symbol could not be extracted.');
     if (marketType === 'UNKNOWN') reasons.push('Market type (SPOT vs PERP/FUTURES) could not be verified.');
+  } else if (isSellScopeIncomplete) {
+    classification = 'UNKNOWN';
+    reasons.push(
+      'Incomplete SELL details: explicit exitScope (FULL, PARTIAL_PERCENT, PARTIAL_QTY, or PARTIAL_USD) is required; SELL is never assumed to close 100%.'
+    );
   } else if (side === 'BUY') {
     classification = 'VALID_SPOT_BUY';
     reasons.push('Verified trader SPOT BUY signal passed parser validation.');
   } else {
     classification = 'VALID_SPOT_SELL';
-    reasons.push('Verified trader SPOT SELL signal passed parser validation.');
+    reasons.push(`Verified trader SPOT SELL (${exitInfo.exitScope}) signal passed parser validation.`);
   }
 
   return {
@@ -374,6 +602,17 @@ export function parseAndClassifyFomoSignal(
     network,
     tradeValueUsd,
     eventTimestampIso,
+    notificationPostTimeIso,
+    tradeEventTimeIso,
+    timeAssessment: timeEval.assessment,
+    timeLagMs: timeEval.lagMs,
+    clientObservedStale,
+    clientTimeAssessment,
+    exitScope: exitInfo.exitScope,
+    exitPercent: exitInfo.exitPercent,
+    exitQty: exitInfo.exitQty,
+    availableBalanceQty,
+    availableQuoteUsd,
     receivedAtIso,
     marketType,
     classification,

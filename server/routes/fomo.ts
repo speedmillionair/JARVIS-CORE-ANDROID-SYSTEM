@@ -8,6 +8,68 @@ import type { FomoSignalSource } from '../fomo/types.ts';
 
 export const fomoRouter = Router();
 
+const FOMO_RATE_LIMIT_WINDOW_MS = 60_000;
+const FOMO_RATE_LIMIT_MAX_REQUESTS = 30;
+const FOMO_RATE_LIMIT_MAX_KEYS = 500;
+const FOMO_MAX_RAW_TEXT_LENGTH = 4096;
+const FOMO_MAX_EXTERNAL_EVENT_ID_LENGTH = 256;
+const FOMO_MAX_DEVICE_ID_LENGTH = 128;
+const FOMO_MAX_PAYLOAD_BYTES = 32 * 1024;
+
+const fomoRateBuckets = new Map<string, number[]>();
+
+export function checkFomoWebhookRateLimit(
+  clientKey: string,
+  nowMs: number = Date.now()
+): { allowed: boolean; retryAfterSeconds: number; remaining: number } {
+  const windowStart = nowMs - FOMO_RATE_LIMIT_WINDOW_MS;
+  const existing = fomoRateBuckets.get(clientKey) ?? [];
+  const active = existing.filter((ts) => ts > windowStart);
+
+  if (active.length >= FOMO_RATE_LIMIT_MAX_REQUESTS) {
+    const oldest = active[0] ?? nowMs;
+    const retryAfterMs = Math.max(1000, oldest + FOMO_RATE_LIMIT_WINDOW_MS - nowMs);
+    fomoRateBuckets.set(clientKey, active);
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
+      remaining: 0,
+    };
+  }
+
+  active.push(nowMs);
+  fomoRateBuckets.set(clientKey, active);
+
+  // Bound in-memory map size on long-running instances
+  if (fomoRateBuckets.size > FOMO_RATE_LIMIT_MAX_KEYS) {
+    for (const [key, timestamps] of fomoRateBuckets.entries()) {
+      const stillActive = timestamps.filter((ts) => ts > windowStart);
+      if (stillActive.length === 0) {
+        fomoRateBuckets.delete(key);
+      } else {
+        fomoRateBuckets.set(key, stillActive);
+      }
+    }
+    if (fomoRateBuckets.size > FOMO_RATE_LIMIT_MAX_KEYS) {
+      const oldestKey = fomoRateBuckets.keys().next().value;
+      if (typeof oldestKey === 'string') {
+        fomoRateBuckets.delete(oldestKey);
+      }
+    }
+  }
+
+  return {
+    allowed: true,
+    retryAfterSeconds: 0,
+    remaining: Math.max(0, FOMO_RATE_LIMIT_MAX_REQUESTS - active.length),
+  };
+}
+
+/** Reset helper used by unit tests only. */
+export function resetFomoWebhookRateLimitForTests(): void {
+  fomoRateBuckets.clear();
+}
+
 /**
  * Provider-independent server-side FOMO signal ingestion webhook.
  * Supports future Android Notification Listener forwarding or third-party webhook feeds.
@@ -15,6 +77,23 @@ export const fomoRouter = Router();
  * Never executes any Binance order (Spot dry-run guard only in Phase 2).
  */
 fomoRouter.post('/webhook', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  const rate = checkFomoWebhookRateLimit(clientIp);
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSeconds));
+    res.status(429).json({
+      error: 'Too many FOMO webhook requests. Retry later.',
+      retryAfterSeconds: rate.retryAfterSeconds,
+    });
+    return;
+  }
+
+  const deviceIdHeader = req.header('x-device-id');
+  if (typeof deviceIdHeader === 'string' && deviceIdHeader.length > FOMO_MAX_DEVICE_ID_LENGTH) {
+    res.status(400).json({ error: 'X-Device-Id header exceeds maximum allowed length.' });
+    return;
+  }
+
   const auth = verifyFomoWebhookSecret(
     req.header('x-fomo-webhook-secret'),
     req.header('authorization')
@@ -29,6 +108,31 @@ fomoRouter.post('/webhook', async (req, res) => {
 
   if (!auth.valid) {
     res.status(401).json({ error: 'Invalid FOMO webhook secret.' });
+    return;
+  }
+
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    res.status(400).json({ error: 'Webhook body must be a JSON object.' });
+    return;
+  }
+
+  const body = req.body as Record<string, unknown>;
+  const serializedBytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+  if (serializedBytes > FOMO_MAX_PAYLOAD_BYTES) {
+    res.status(413).json({ error: 'Webhook payload exceeds maximum allowed size (32 KB).' });
+    return;
+  }
+
+  if (typeof body.rawText === 'string' && body.rawText.length > FOMO_MAX_RAW_TEXT_LENGTH) {
+    res.status(413).json({ error: 'rawText exceeds maximum allowed length (4096 chars).' });
+    return;
+  }
+
+  if (
+    typeof body.externalEventId === 'string' &&
+    body.externalEventId.length > FOMO_MAX_EXTERNAL_EVENT_ID_LENGTH
+  ) {
+    res.status(400).json({ error: 'externalEventId exceeds maximum allowed length (256 chars).' });
     return;
   }
 
@@ -51,7 +155,6 @@ fomoRouter.post('/webhook', async (req, res) => {
     return;
   }
 
-  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
   const allowedSources: FomoSignalSource[] = [
     'official_fomo_api',
     'android_notification',
@@ -83,6 +186,31 @@ fomoRouter.post('/webhook', async (req, res) => {
             ? body.tradeValueUsd
             : null,
         eventTimestampIso: typeof body.eventTimestampIso === 'string' ? body.eventTimestampIso : null,
+        notificationPostTimeIso:
+          typeof body.notificationPostTimeIso === 'string' ? body.notificationPostTimeIso : null,
+        tradeEventTimeIso:
+          typeof body.tradeEventTimeIso === 'string' ? body.tradeEventTimeIso : null,
+        clientObservedStale:
+          typeof body.clientObservedStale === 'boolean' ? body.clientObservedStale : null,
+        clientTimeAssessment:
+          typeof body.clientTimeAssessment === 'string' ? body.clientTimeAssessment : null,
+        exitScope: typeof body.exitScope === 'string' ? body.exitScope : null,
+        exitPercent:
+          typeof body.exitPercent === 'number' || typeof body.exitPercent === 'string'
+            ? body.exitPercent
+            : null,
+        exitQty:
+          typeof body.exitQty === 'number' || typeof body.exitQty === 'string'
+            ? body.exitQty
+            : null,
+        availableBalanceQty:
+          typeof body.availableBalanceQty === 'number' || typeof body.availableBalanceQty === 'string'
+            ? body.availableBalanceQty
+            : null,
+        availableQuoteUsd:
+          typeof body.availableQuoteUsd === 'number' || typeof body.availableQuoteUsd === 'string'
+            ? body.availableQuoteUsd
+            : null,
         marketType: typeof body.marketType === 'string' ? body.marketType : null,
         isTest: Boolean(body.isTest),
       }
@@ -94,7 +222,10 @@ fomoRouter.post('/webhook', async (req, res) => {
       parsedLogId: result.parsedLogId,
       duplicate: result.duplicate,
       classification: result.parsed.classification,
+      timeAssessment: result.parsed.timeAssessment,
+      exitScope: result.parsed.exitScope,
       eligibleForSpotCopy: result.parsed.eligibleForSpotCopy,
+      orderIdempotencyKey: result.spotGuard.orderIdempotencyKey,
       spotGuardMode: result.spotGuard.mode,
       executedLiveOrder: false,
     });

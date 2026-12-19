@@ -88,4 +88,79 @@ class FomoPayloadBuilderTest {
             TimePolicy.assessTradeAge(basePostTimeMs, basePostTimeMs + 90_001L)
         )
     }
+
+    @Test
+    fun rawTextAtExact4096CharsIsNotTruncated() {
+        val exactText = "a".repeat(FomoPayloadBuilder.MAX_RAW_TEXT_CHARS)
+        val clamped = FomoPayloadBuilder.clampRawText(exactText)
+        assertEquals(FomoPayloadBuilder.MAX_RAW_TEXT_CHARS, clamped.length)
+        assertFalse(clamped.endsWith("[TRUNCATED]"))
+    }
+
+    @Test
+    fun rawTextOver4096CharsIsTruncatedWithSuffix() {
+        val longText = "x".repeat(5000)
+        val (payload, _) = FomoPayloadBuilder.buildPayload(
+            snapshot = sample(text = longText),
+            deviceId = "and-test-01",
+            referenceNowMs = basePostTimeMs
+        )
+        assertTrue(payload.rawText.length <= FomoPayloadBuilder.MAX_RAW_TEXT_CHARS)
+        assertTrue(payload.rawText.endsWith("[TRUNCATED]"))
+    }
+
+    @Test
+    fun truncationNeverSplitsUtf16SurrogatePair() {
+        val emoji = "\uD83D\uDE80" // rocket emoji (2 UTF-16 chars)
+        val suffixLen = " …[TRUNCATED]".length
+        val budget = FomoPayloadBuilder.MAX_RAW_TEXT_CHARS - suffixLen
+        // Place emoji so its high surrogate sits right at index (budget - 1)
+        val prefix = "b".repeat(budget - 1)
+        val textWithBoundaryEmoji = prefix + emoji + "c".repeat(200)
+        val clamped = FomoPayloadBuilder.clampRawText(textWithBoundaryEmoji)
+
+        assertTrue(clamped.length <= FomoPayloadBuilder.MAX_RAW_TEXT_CHARS)
+        assertTrue(clamped.endsWith("[TRUNCATED]"))
+        val contentBeforeSuffix = clamped.removeSuffix(" …[TRUNCATED]")
+        assertFalse(
+            "Last character before suffix must not be an unpaired high surrogate",
+            contentBeforeSuffix.isNotEmpty() && Character.isHighSurrogate(contentBeforeSuffix.last())
+        )
+    }
+
+    @Test
+    fun longArabicTextIsTruncatedSafelyWithinLimit() {
+        val arabicText = "اشترى متداول موثق عملة جديدة ".repeat(250)
+        val clamped = FomoPayloadBuilder.clampRawText(arabicText)
+        assertTrue(clamped.length <= FomoPayloadBuilder.MAX_RAW_TEXT_CHARS)
+        assertTrue(clamped.endsWith("[TRUNCATED]"))
+        assertTrue(clamped.startsWith("اشترى"))
+    }
+
+    @Test
+    fun externalEventIdHashesFullUntruncatedText() {
+        val commonPrefix = "z".repeat(4500)
+        val s1 = sample(key = "0|long|1", text = commonPrefix + "_ONE")
+        val s2 = sample(key = "0|long|1", text = commonPrefix + "_TWO")
+        assertNotEquals(
+            FomoPayloadBuilder.buildExternalEventId(s1),
+            FomoPayloadBuilder.buildExternalEventId(s2)
+        )
+    }
+
+    @Test
+    fun buildPayloadSupportsIsolatedDryRunTestFlag() {
+        val (payload, json) = FomoPayloadBuilder.buildPayload(
+            snapshot = sample(key = "dryrun-test-1", text = "[TEST] Connectivity probe"),
+            deviceId = "and-test-01",
+            referenceNowMs = basePostTimeMs,
+            explicitTradeEventTimeIso = null,
+            isTest = true
+        )
+        assertTrue(payload.isTest)
+        assertTrue(payload.dryRunOnly)
+        assertNull(payload.tradeEventTimeIso)
+        assertTrue(json.contains("\"isTest\":true"))
+        assertTrue(json.contains("\"dryRunOnly\":true"))
+    }
 }

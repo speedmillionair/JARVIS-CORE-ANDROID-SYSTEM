@@ -232,6 +232,15 @@ export async function ingestFomoSignalEvent(
         network: input.network ?? null,
         tradeValueUsd: input.tradeValueUsd ?? null,
         eventTimestampIso: input.eventTimestampIso ?? null,
+        notificationPostTimeIso: input.notificationPostTimeIso ?? null,
+        tradeEventTimeIso: input.tradeEventTimeIso ?? null,
+        clientObservedStale: input.clientObservedStale ?? null,
+        clientTimeAssessment: input.clientTimeAssessment ?? null,
+        exitScope: input.exitScope ?? null,
+        exitPercent: input.exitPercent ?? null,
+        exitQty: input.exitQty ?? null,
+        availableBalanceQty: input.availableBalanceQty ?? null,
+        availableQuoteUsd: input.availableQuoteUsd ?? null,
         marketType: input.marketType ?? null,
         is_test: Boolean(input.isTest),
         test_run_id: input.testRunId ?? null,
@@ -267,7 +276,7 @@ export async function ingestFomoSignalEvent(
     : preliminary;
 
   // 4. Evaluate Binance Spot-only guard (DRY-RUN ONLY, zero execution)
-  const spotGuard = evaluateBinanceSpotGuard(parsed);
+  const spotGuard = evaluateBinanceSpotGuard(parsed, { isDuplicateOrder: isDuplicate });
 
   // 5. Persist parsed signal classification
   const { data: parsedRow, error: parsedErr } = await db

@@ -37,6 +37,9 @@ data class FomoWebhookPayload(
 
 object FomoPayloadBuilder {
 
+    const val MAX_RAW_TEXT_CHARS = 4096
+    private const val TRUNCATION_SUFFIX = " …[TRUNCATED]"
+
     @OptIn(ExperimentalSerializationApi::class)
     private val json = Json {
         encodeDefaults = true
@@ -60,10 +63,12 @@ object FomoPayloadBuilder {
         isTest: Boolean = false
     ): Pair<FomoWebhookPayload, String> {
         val body = preferredBody(snapshot)
-        val rawText = listOf(snapshot.title.trim(), body, snapshot.subText.trim())
+        val fullRawText = listOf(snapshot.title.trim(), body, snapshot.subText.trim())
             .filter { it.isNotEmpty() }
             .joinToString(" | ")
+        val rawText = clampRawText(fullRawText)
 
+        // Hash MUST remain derived from the full untruncated notification content.
         val externalEventId = buildExternalEventId(snapshot)
         val notificationPostTimeIso = Instant.ofEpochMilli(snapshot.postTimeMs).toString()
         val assessment = TimePolicy.assessNotificationAge(snapshot.postTimeMs, referenceNowMs)
@@ -86,6 +91,21 @@ object FomoPayloadBuilder {
             isTest = isTest
         )
         return payload to json.encodeToString(payload)
+    }
+
+    internal fun clampRawText(
+        text: String,
+        maxChars: Int = MAX_RAW_TEXT_CHARS
+    ): String {
+        if (text.length <= maxChars) return text
+        if (maxChars <= TRUNCATION_SUFFIX.length) {
+            return text.substring(0, maxChars)
+        }
+        var cutIndex = maxChars - TRUNCATION_SUFFIX.length
+        if (cutIndex > 0 && Character.isHighSurrogate(text[cutIndex - 1])) {
+            cutIndex -= 1
+        }
+        return text.substring(0, cutIndex) + TRUNCATION_SUFFIX
     }
 
     private fun preferredBody(snapshot: RawNotificationSnapshot): String {

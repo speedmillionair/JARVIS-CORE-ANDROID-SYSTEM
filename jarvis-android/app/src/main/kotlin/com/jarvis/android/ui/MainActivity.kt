@@ -15,10 +15,14 @@ import com.jarvis.android.JarvisApplication
 import com.jarvis.android.R
 import com.jarvis.android.core.storage.OutboxEntity
 import com.jarvis.android.features.fomo_bridge.FomoNotificationListener
+import com.jarvis.android.features.fomo_bridge.FomoPayloadBuilder
 import com.jarvis.android.features.fomo_bridge.FomoUploadWorker
+import com.jarvis.android.features.fomo_bridge.RawNotificationSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.IOException
 
 /**
  * Minimal Phase 1 control screen:
@@ -106,12 +110,87 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val btnSendDryRunTest = findViewById<Button>(R.id.btnSendDryRunTest)
+        btnSendDryRunTest.setOnClickListener {
+            sendDryRunTestSignal(btnSendDryRunTest)
+        }
+
         findViewById<Button>(R.id.btnOpenNotificationAccess).setOnClickListener {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }
 
         findViewById<Button>(R.id.btnOpenBatterySettings).setOnClickListener {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+    }
+
+    private fun sendDryRunTestSignal(button: Button) {
+        val serverUrl = app.secretStore.getServerUrl()
+        val webhookSecret = app.secretStore.getWebhookSecret()
+        val deviceId = app.secretStore.getDeviceId()
+
+        if (serverUrl.isBlank() || webhookSecret.isBlank()) {
+            Toast.makeText(
+                this,
+                "Save HTTPS URL and webhook secret locally first.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+
+        // Direct test probe: does NOT modify Kill Switch and does NOT enqueue in Room Outbox.
+        button.isEnabled = false
+        lifecycleScope.launch(Dispatchers.IO) {
+            val summary = try {
+                val nowMs = System.currentTimeMillis()
+                val snapshot = RawNotificationSnapshot(
+                    packageName = "com.jarvis.android.test",
+                    notificationKey = "dryrun-test-$nowMs",
+                    postTimeMs = nowMs,
+                    isGroupSummary = false,
+                    isOngoing = false,
+                    title = "DRY_RUN Connectivity Test",
+                    text = "[TEST] Connectivity probe from Android Bridge (no trade)",
+                    bigText = "",
+                    subText = ""
+                )
+                val (_, payloadJson) = FomoPayloadBuilder.buildPayload(
+                    snapshot = snapshot,
+                    deviceId = deviceId,
+                    referenceNowMs = nowMs,
+                    explicitTradeEventTimeIso = null,
+                    isTest = true
+                )
+                val result = app.apiClient.postJson(
+                    serverUrl = serverUrl,
+                    webhookSecret = webhookSecret,
+                    deviceId = deviceId,
+                    jsonBody = payloadJson
+                )
+                val executedLive = extractExecutedLiveOrder(result.body)
+                "HTTP ${result.httpStatus} · executedLiveOrder=${executedLive ?: "unknown"}"
+            } catch (_: IllegalArgumentException) {
+                "Invalid HTTPS URL configuration."
+            } catch (_: IOException) {
+                "Network error while reaching webhook."
+            } finally {
+                withContext(Dispatchers.Main) {
+                    button.isEnabled = true
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                Toast.makeText(this@MainActivity, summary, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun extractExecutedLiveOrder(responseBody: String): Boolean? {
+        return try {
+            val json = JSONObject(responseBody)
+            if (json.has("executedLiveOrder")) json.optBoolean("executedLiveOrder") else null
+        } catch (_: Exception) {
+            null
         }
     }
 
