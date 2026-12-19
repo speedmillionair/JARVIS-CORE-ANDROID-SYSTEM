@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">J.A.R.V.I.S. Bridge</string>
+    <string name="notification_listener_label">J.A.R.V.I.S. FOMO Notification Bridge (DRY_RUN_ONLY)</string>
+</resources>

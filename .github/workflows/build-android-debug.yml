@@ -1,0 +1,77 @@
+name: Build J.A.R.V.I.S. Android Debug APK (Phase 1)
+
+on:
+  push:
+    paths:
+      - "jarvis-android/**"
+      - ".github/workflows/build-android-debug.yml"
+  pull_request:
+    paths:
+      - "jarvis-android/**"
+      - ".github/workflows/build-android-debug.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    name: Test & Build Debug APK (DRY_RUN_ONLY)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Secret hygiene check (block committed secrets)
+        shell: bash
+        run: |
+          if grep -rnIE 'sk-(or-v1-|proj-|live-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{25,}|sb_(secret|publishable)_[A-Za-z0-9_-]{16,}|BEGIN [A-Z ]*PRIVATE KEY' jarvis-android/ --exclude='*.md'; then
+            echo "ERROR: Potential secret detected inside jarvis-android/"
+            exit 1
+          fi
+          echo "OK: No secret patterns detected inside jarvis-android/"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 35 & Build Tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Run JVM Unit Tests (Phase 1)
+        working-directory: jarvis-android
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Assemble Debug APK (testing only — NOT signed production)
+        working-directory: jarvis-android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-android-debug-apk
+          path: jarvis-android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-android-unit-test-reports
+          path: jarvis-android/app/build/reports/tests/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: warn
