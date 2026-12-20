@@ -14,6 +14,10 @@ import {
 } from '../monitors/goldReporting.ts';
 import { computeNextRunDate, normalizeTimezone } from './cronUtils.ts';
 import { isCronSecretConfigured, runDueScheduledJobs } from './jobRunner.ts';
+import {
+  createSupabaseDemoStore,
+  evaluateOpenPositionsTick,
+} from '../demo/demoTradingEngine.ts';
 
 const DEFAULT_GOLD_JOB_CRON = '*/5 * * * *';
 const DEFAULT_GOLD_JOB_NAME = 'مراقب الذهب الذكي 24/7 (XAU/USD · H1 & H4)';
@@ -170,6 +174,13 @@ export async function runBackgroundSchedulerTick(): Promise<void> {
         uiLanguage: lang,
         force: false,
       }).catch(() => undefined);
+    }
+
+    // Isolated DRY_RUN_ONLY demo SL/TP & mark-price evaluation (never affects XAU/USD Gold monitor)
+    if (job?.owner_id) {
+      const demoStore = createSupabaseDemoStore(serviceClient);
+      await evaluateOpenPositionsTick(demoStore, String(job.owner_id), false).catch(() => undefined);
+      await evaluateOpenPositionsTick(demoStore, String(job.owner_id), true).catch(() => undefined);
     }
 
     daemonState.lastSuccessAt = new Date().toISOString();

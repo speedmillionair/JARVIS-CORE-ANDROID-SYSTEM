@@ -5,6 +5,11 @@ import {
   verifyFomoWebhookSecret,
 } from '../fomo/fomoConnector.ts';
 import type { FomoSignalSource } from '../fomo/types.ts';
+import {
+  createSupabaseDemoStore,
+  executeFomoSignalInDemo,
+  isDemoSchemaMissingError,
+} from '../demo/demoTradingEngine.ts';
 
 export const fomoRouter = Router();
 
@@ -216,6 +221,44 @@ fomoRouter.post('/webhook', async (req, res) => {
       }
     );
 
+    let demoResult: Record<string, unknown> | null = null;
+    if (!result.duplicate && result.spotGuard.allowedForFutureExecution) {
+      try {
+        const demoStore = createSupabaseDemoStore(serviceClient);
+        const execOutcome = await executeFomoSignalInDemo({
+          store: demoStore,
+          ownerId: String(lockRow.owner_user_id),
+          parsed: result.parsed,
+          spotGuard: result.spotGuard,
+          rawLogId: result.rawLogId,
+          parsedLogId: result.parsedLogId,
+        });
+        demoResult = {
+          attempted: execOutcome.attempted,
+          status: execOutcome.status,
+          duplicate: execOutcome.duplicate,
+          isTest: execOutcome.isTest,
+          orderId: execOutcome.orderId,
+          positionId: execOutcome.positionId,
+          symbol: execOutcome.symbol,
+          reason: execOutcome.reason,
+          executedLiveOrder: false,
+        };
+      } catch (demoErr) {
+        demoResult = {
+          attempted: false,
+          status: 'SKIPPED',
+          schemaMissing: isDemoSchemaMissingError(demoErr),
+          reason: isDemoSchemaMissingError(demoErr)
+            ? 'Demo schema not applied yet in Supabase.'
+            : demoErr instanceof Error
+              ? demoErr.message
+              : 'Demo evaluation skipped.',
+          executedLiveOrder: false,
+        };
+      }
+    }
+
     res.status(200).json({
       ok: true,
       rawLogId: result.rawLogId,
@@ -228,6 +271,7 @@ fomoRouter.post('/webhook', async (req, res) => {
       orderIdempotencyKey: result.spotGuard.orderIdempotencyKey,
       spotGuardMode: result.spotGuard.mode,
       executedLiveOrder: false,
+      ...(demoResult ? { demoResult } : {}),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'FOMO webhook ingestion error.';

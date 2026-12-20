@@ -253,3 +253,123 @@ ALTER TABLE public.tasks
   ADD CONSTRAINT tasks_status_check
   CHECK (status IN ('pending', 'in_progress', 'awaiting_approval', 'completed', 'failed', 'cancelled'));
 
+-- 10. Demo Trading Engine (DRY_RUN_ONLY — zero real trading, strict RLS & owner isolation)
+-- Mirrors supabase/migrations/demo_trading_engine.sql
+CREATE TABLE IF NOT EXISTS public.demo_portfolios (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  label text NOT NULL DEFAULT 'Main Demo Portfolio',
+  is_test boolean NOT NULL DEFAULT false,
+  auto_execute_from_fomo boolean NOT NULL DEFAULT false,
+  starting_balance_usd numeric(20, 4) NOT NULL DEFAULT 10000.0000 CHECK (starting_balance_usd > 0),
+  available_cash_usd numeric(20, 4) NOT NULL DEFAULT 10000.0000 CHECK (available_cash_usd >= 0),
+  daily_realized_pnl_usd numeric(20, 4) NOT NULL DEFAULT 0.0000,
+  daily_pnl_date date NOT NULL DEFAULT CURRENT_DATE,
+  max_risk_per_trade_pct numeric(8, 4) NOT NULL DEFAULT 2.0000 CHECK (max_risk_per_trade_pct > 0 AND max_risk_per_trade_pct <= 100),
+  max_position_usd numeric(20, 4) NOT NULL DEFAULT 500.0000 CHECK (max_position_usd > 0),
+  max_open_positions integer NOT NULL DEFAULT 5 CHECK (max_open_positions BETWEEN 1 AND 50),
+  max_daily_loss_pct numeric(8, 4) NOT NULL DEFAULT 5.0000 CHECK (max_daily_loss_pct > 0 AND max_daily_loss_pct <= 100),
+  fee_bps integer NOT NULL DEFAULT 10 CHECK (fee_bps BETWEEN 0 AND 500),
+  slippage_bps integer NOT NULL DEFAULT 15 CHECK (slippage_bps BETWEEN 0 AND 500),
+  default_sl_pct numeric(8, 4) NOT NULL DEFAULT 5.0000 CHECK (default_sl_pct > 0 AND default_sl_pct < 100),
+  default_tp_pct numeric(8, 4) NOT NULL DEFAULT 10.0000 CHECK (default_tp_pct > 0 AND default_tp_pct <= 1000),
+  cooldown_seconds integer NOT NULL DEFAULT 60 CHECK (cooldown_seconds >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (owner_id, is_test)
+);
+
+ALTER TABLE public.demo_portfolios ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "demo_portfolios_rw" ON public.demo_portfolios;
+CREATE POLICY "demo_portfolios_rw"
+  ON public.demo_portfolios FOR ALL
+  USING (auth.uid() = owner_id)
+  WITH CHECK (auth.uid() = owner_id);
+
+CREATE TABLE IF NOT EXISTS public.demo_positions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  portfolio_id uuid NOT NULL REFERENCES public.demo_portfolios(id) ON DELETE CASCADE,
+  symbol text NOT NULL,
+  base_asset text NOT NULL,
+  network text,
+  contract_address text,
+  status text NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED')),
+  initial_qty numeric(28, 10) NOT NULL CHECK (initial_qty > 0),
+  remaining_qty numeric(28, 10) NOT NULL CHECK (remaining_qty >= 0),
+  entry_price_usd numeric(28, 10) NOT NULL CHECK (entry_price_usd > 0),
+  entry_notional_usd numeric(20, 4) NOT NULL CHECK (entry_notional_usd > 0),
+  entry_fee_usd numeric(20, 4) NOT NULL DEFAULT 0.0000 CHECK (entry_fee_usd >= 0),
+  entry_slippage_bps integer NOT NULL DEFAULT 0,
+  stop_loss_price numeric(28, 10) CHECK (stop_loss_price IS NULL OR stop_loss_price > 0),
+  take_profit_price numeric(28, 10) CHECK (take_profit_price IS NULL OR take_profit_price > 0),
+  last_price_usd numeric(28, 10),
+  last_price_at timestamptz,
+  unrealized_pnl_usd numeric(20, 4) NOT NULL DEFAULT 0.0000,
+  realized_pnl_usd numeric(20, 4) NOT NULL DEFAULT 0.0000,
+  total_fees_usd numeric(20, 4) NOT NULL DEFAULT 0.0000,
+  close_reason text CHECK (close_reason IS NULL OR close_reason IN ('SIGNAL_SELL', 'STOP_LOSS', 'TAKE_PROFIT', 'MANUAL_CLOSE')),
+  source_trader text,
+  source_dedup_key text,
+  order_idempotency_key text NOT NULL,
+  is_test boolean NOT NULL DEFAULT false,
+  opened_at timestamptz NOT NULL DEFAULT now(),
+  closed_at timestamptz,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (owner_id, order_idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_demo_positions_owner_status
+  ON public.demo_positions(owner_id, is_test, status, opened_at DESC);
+CREATE INDEX IF NOT EXISTS idx_demo_positions_symbol_status
+  ON public.demo_positions(owner_id, portfolio_id, symbol, status, opened_at ASC);
+
+ALTER TABLE public.demo_positions ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "demo_positions_rw" ON public.demo_positions;
+CREATE POLICY "demo_positions_rw"
+  ON public.demo_positions FOR ALL
+  USING (auth.uid() = owner_id)
+  WITH CHECK (auth.uid() = owner_id);
+
+CREATE TABLE IF NOT EXISTS public.demo_orders (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  owner_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  portfolio_id uuid NOT NULL REFERENCES public.demo_portfolios(id) ON DELETE CASCADE,
+  position_id uuid REFERENCES public.demo_positions(id) ON DELETE SET NULL,
+  symbol text NOT NULL,
+  side text NOT NULL CHECK (side IN ('BUY', 'SELL')),
+  exit_scope text CHECK (exit_scope IS NULL OR exit_scope IN ('FULL', 'PARTIAL_PERCENT', 'PARTIAL_QTY', 'PARTIAL_USD', 'UNKNOWN')),
+  requested_usd numeric(20, 4),
+  requested_qty numeric(28, 10),
+  executed_qty numeric(28, 10) NOT NULL DEFAULT 0,
+  quoted_price_usd numeric(28, 10),
+  executed_price_usd numeric(28, 10),
+  fee_usd numeric(20, 4) NOT NULL DEFAULT 0.0000,
+  slippage_bps integer NOT NULL DEFAULT 0,
+  realized_pnl_usd numeric(20, 4) NOT NULL DEFAULT 0.0000,
+  status text NOT NULL CHECK (status IN ('FILLED', 'BLOCKED', 'REJECTED')),
+  blocked_reason text,
+  price_source text,
+  source_dedup_key text,
+  order_idempotency_key text NOT NULL,
+  raw_log_id text,
+  parsed_log_id text,
+  is_test boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (owner_id, order_idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_demo_orders_owner_created
+  ON public.demo_orders(owner_id, is_test, created_at DESC);
+
+ALTER TABLE public.demo_orders ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "demo_orders_rw" ON public.demo_orders;
+CREATE POLICY "demo_orders_rw"
+  ON public.demo_orders FOR ALL
+  USING (auth.uid() = owner_id)
+  WITH CHECK (auth.uid() = owner_id);
+
+-- Atomic RPC functions are defined in full inside supabase/migrations/demo_trading_engine.sql.
+-- Run supabase/migrations/demo_trading_engine.sql once in Supabase SQL Editor to install tables, RLS, and locked RPCs.
+
+

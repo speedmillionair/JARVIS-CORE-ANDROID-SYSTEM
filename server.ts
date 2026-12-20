@@ -19,11 +19,17 @@ import { telephonyRouter } from './server/routes/telephony.ts';
 import { telegramRouter } from './server/routes/telegram.ts';
 import { cronRouter } from './server/routes/cron.ts';
 import { fomoRouter } from './server/routes/fomo.ts';
+import { demoRouter } from './server/routes/demo.ts';
 import {
   getFomoConnectorStatus,
   getOrInitFomoWatchlist,
 } from './server/fomo/fomoConnector.ts';
 import { runFomoPhase2AcceptanceTests } from './server/fomo/fomoVerification.ts';
+import {
+  createSupabaseDemoStore,
+  isDemoSchemaMissingError,
+} from './server/demo/demoTradingEngine.ts';
+import { runDemoEngineVerificationSuite } from './server/demo/demoVerification.ts';
 import { isTelegramWebhookSecretConfigured } from './server/integrations/telegram.ts';
 import {
   fetchTwelveDataXauBundle,
@@ -781,10 +787,73 @@ async function startServer() {
     }
   });
 
+  // Loopback-only Demo Trading Engine verification runner (DRY_RUN_ONLY, zero real trades)
+  app.post('/api/internal/demo-verify', async (req, res) => {
+    const remote = req.socket.remoteAddress ?? '';
+    const isLoopback =
+      remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    const isProxied = Boolean(req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']);
+
+    if (!isLoopback || isProxied) {
+      res.status(403).json({ error: 'Forbidden.' });
+      return;
+    }
+
+    const mode =
+      req.body && typeof req.body === 'object' && (req.body as Record<string, unknown>).mode === 'supabase'
+        ? 'supabase'
+        : 'memory';
+
+    try {
+      if (mode === 'supabase') {
+        const serviceClient = createServiceClient();
+        if (!serviceClient) {
+          res.status(503).json({ error: 'SUPABASE_SERVICE_ROLE_KEY not available.' });
+          return;
+        }
+        const { data: lockRow } = await serviceClient
+          .from('system_owner_lock')
+          .select('owner_user_id')
+          .eq('id', 1)
+          .maybeSingle();
+        if (!lockRow?.owner_user_id) {
+          res.status(409).json({ error: 'Owner account not initialized in system_owner_lock.' });
+          return;
+        }
+        const report = await runDemoEngineVerificationSuite({
+          store: createSupabaseDemoStore(serviceClient),
+          ownerId: String(lockRow.owner_user_id),
+          includeLiveBinanceFetch: true,
+          includeSqlStaticAudit: true,
+        });
+        res.status(report.ok ? 200 : 500).json(report);
+        return;
+      }
+
+      const report = await runDemoEngineVerificationSuite({
+        includeLiveBinanceFetch: true,
+        includeSqlStaticAudit: true,
+      });
+      res.status(report.ok ? 200 : 500).json(report);
+    } catch (err) {
+      if (isDemoSchemaMissingError(err)) {
+        res.status(503).json({
+          ok: false,
+          schemaMissing: true,
+          migrationFile: 'supabase/migrations/demo_trading_engine.sql',
+          error: 'Demo Trading Engine tables are not applied in Supabase yet.',
+        });
+        return;
+      }
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // Browser-facing authenticated routes with CSRF origin validation
   app.use('/api/auth', verifyCsrfOrigin, authRouter);
   app.use('/api/workspace', verifyCsrfOrigin, workspaceRouter);
   app.use('/api/agent', verifyCsrfOrigin, agentRouter);
+  app.use('/api/demo', verifyCsrfOrigin, demoRouter);
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
