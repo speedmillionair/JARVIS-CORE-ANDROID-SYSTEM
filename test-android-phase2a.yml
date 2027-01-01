@@ -1,0 +1,63 @@
+name: Test J.A.R.V.I.S. Android Unit Suite (Phase 2A)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-phase2a-unit:
+    name: Run Kotlin Unit Tests (Phase 2A · DRY_RUN_ONLY)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Secret hygiene & DRY_RUN_ONLY check
+        shell: bash
+        run: |
+          if grep -rnIE 'sk-(or-v1-|proj-|live-)?[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{25,}|sb_(secret|publishable)_[A-Za-z0-9_-]{16,}|BEGIN [A-Z ]*PRIVATE KEY' jarvis-android/ --exclude='*.md'; then
+            echo "ERROR: Potential secret detected inside jarvis-android/"
+            exit 1
+          fi
+          if ! grep -q 'buildConfigField("boolean", "DRY_RUN_ONLY", "true")' jarvis-android/app/build.gradle.kts; then
+            echo "ERROR: DRY_RUN_ONLY must remain true in jarvis-android/app/build.gradle.kts"
+            exit 1
+          fi
+          echo "OK: Secret hygiene and DRY_RUN_ONLY=true verified"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+
+      - name: Install Android API 35 & Build Tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Run JVM Unit Tests (Phase 2A)
+        working-directory: jarvis-android
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-android-phase2a-unit-test-reports
+          path: jarvis-android/app/build/reports/tests/testDebugUnitTest/
+          retention-days: 14
+          if-no-files-found: warn
